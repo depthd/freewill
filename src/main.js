@@ -36,11 +36,12 @@ const movementKeys = new Set([
   'KeyW', 'ArrowUp', 'KeyA', 'ArrowLeft', 'KeyS', 'ArrowDown', 'KeyD', 'ArrowRight',
 ]);
 const touchControls = byId('touch-controls');
-const crosshair = byId('crosshair');
 const player = new THREE.Vector3();
 const direction = new THREE.Vector3();
-const eyeHeight = 1.65;
-const lookOrder = 'YXZ';
+const playerLimit = WALK_LIMIT - .15;
+// The innermost face of the widest arcade column is at 7.6725 m.
+const cameraLimit = COURT_SIZE / 2 - .46;
+const playerSpeed = 1.12;
 const mapCanvas = byId('map');
 const mapInterior = 122;
 const map = mapCanvas.getContext('2d');
@@ -139,11 +140,16 @@ async function startScene() {
 
   const pressed = new Set();
   const touchKeys = new Map();
+  const cameraTarget = new THREE.Vector3();
   let walking = false;
   let needsRender = true;
   let yaw = 0;
-  let pitch = 0;
+  let elevation = .31;
+  let heading = Math.PI;
+  let boom = 0;
   let drag = null;
+  let character;
+  let characterRequest;
 
   function resize() {
     const { clientWidth: width, clientHeight: height } = host;
@@ -156,24 +162,40 @@ async function startScene() {
       camera.setViewOffset(width, height, -width * (narrow ? .015 : .112), -height * (narrow ? .174 : .074), width, height);
       camera.fov = narrow ? Math.max(55, THREE.MathUtils.radToDeg(2 * Math.atan(0.42 / camera.aspect))) : 46;
     } else {
-      camera.fov = width < 650 ? 72 : 65;
+      camera.fov = width < 650 ? 53 : 46;
+      updateFollowCamera(0);
     }
     camera.updateProjectionMatrix();
     needsRender = true;
   }
 
-  function updateLook() {
-    camera.rotation.set(pitch, yaw, 0, lookOrder);
+  function updateFollowCamera(dt) {
+    const distance = 3.65 + Math.max(0, .8 - camera.aspect) * .8;
+    const desiredBoom = distance * Math.cos(elevation);
+    const offsetX = Math.sin(yaw);
+    const offsetZ = Math.cos(yaw);
+    const clearance = (position, offset) => Math.abs(offset) < 1e-6
+      ? Infinity
+      : (Math.sign(offset) * cameraLimit - position) / offset;
+    const safeBoom = Math.min(desiredBoom, clearance(player.x, offsetX), clearance(player.z, offsetZ));
+    boom = dt ? Math.min(safeBoom, THREE.MathUtils.damp(boom, safeBoom, 13, dt)) : safeBoom;
+
+    // Keep the avatar framed by lifting the camera when the arcade shortens its horizontal path.
+    const rise = Math.sqrt(Math.max(0, distance ** 2 - boom ** 2));
+    cameraTarget.set(player.x, .98, player.z);
+    camera.position.set(player.x + offsetX * boom, cameraTarget.y + rise, player.z + offsetZ * boom);
+    camera.lookAt(cameraTarget);
     needsRender = true;
   }
 
   function reset() {
     if (walking) {
-      player.set(-.35, eyeHeight, 5.85);
+      player.set(-.35, 0, 3.55);
       yaw = -.16;
-      pitch = -.15;
-      camera.position.copy(player);
-      updateLook();
+      elevation = .31;
+      heading = yaw + Math.PI;
+      character?.reset();
+      updateFollowCamera(0);
     } else {
       orbit.enableDamping = false;
       orbit.update();
@@ -183,6 +205,31 @@ async function startScene() {
       orbit.enableDamping = true;
     }
     needsRender = true;
+  }
+
+  function showCharacter() {
+    if (character) {
+      character.avatar.visible = true;
+      status.textContent = 'Прогулка от третьего лица';
+      return;
+    }
+    status.textContent = 'Загрузка Веспер';
+    characterRequest ??= import('./vesper.js').then(({ loadVesper }) => loadVesper(renderer)).then(result => {
+      character = result;
+      character.avatar.visible = walking;
+      scene.add(character.avatar);
+      if (walking) {
+        character.reset();
+        status.textContent = 'Прогулка от третьего лица';
+      }
+      needsRender = true;
+    }).catch(error => {
+      console.error('Could not load Vesper', error);
+      if (walking) {
+        status.textContent = 'Веспер недоступна. Вернитесь в «Обзор» и повторите';
+        status.parentElement.classList.add('has-error');
+      }
+    }).finally(() => { characterRequest = null; });
   }
 
   function setMode(nextWalking) {
@@ -199,17 +246,22 @@ async function startScene() {
     walkButton.setAttribute('aria-pressed', String(walking));
     byId('overview-hints').hidden = walking;
     byId('walk-hints').hidden = !walking;
-    crosshair.hidden = !walking;
     touchControls.hidden = !walking;
-    status.textContent = walking ? 'Прогулка от первого лица' : 'Сцена готова';
-    resize();
+    mapCanvas.setAttribute('aria-label', walking ? 'Положение Веспер на плане двора' : 'Положение камеры на плане двора');
+    status.parentElement.classList.remove('has-error');
     reset();
+    resize();
+    if (walking) showCharacter();
+    else {
+      if (character) character.avatar.visible = false;
+      status.textContent = 'Сцена готова';
+    }
   }
 
   function look(dx, dy) {
     yaw -= dx * .0031;
-    pitch = THREE.MathUtils.clamp(pitch - dy * .0031, -1.35, 1.35);
-    updateLook();
+    elevation = THREE.MathUtils.clamp(elevation + dy * .0031, .14, 1.11);
+    needsRender = true;
   }
 
   overviewButton.addEventListener('click', () => setMode(false));
@@ -280,27 +332,36 @@ async function startScene() {
   resize();
   reset();
 
-  function walk(dt, time) {
+  function walk(dt) {
     const activeTouches = Array.from(touchKeys.values());
     function down(key, arrow) {
-      return pressed.has(key) || pressed.has(arrow) || activeTouches.includes(key);
+      return !help.open && (pressed.has(key) || pressed.has(arrow) || activeTouches.includes(key));
     }
     const ahead = Number(down('KeyW', 'ArrowUp')) - Number(down('KeyS', 'ArrowDown'));
     const strafe = Number(down('KeyD', 'ArrowRight')) - Number(down('KeyA', 'ArrowLeft'));
-    if (ahead || strafe) {
-      const step = 3.4 * dt / Math.hypot(ahead, strafe);
+    let pace = 0;
+    if (character && dt && (ahead || strafe)) {
+      const step = playerSpeed * dt / Math.hypot(ahead, strafe);
       const sin = Math.sin(yaw);
       const cos = Math.cos(yaw);
-      player.x = THREE.MathUtils.clamp(player.x + (strafe * cos - ahead * sin) * step, -WALK_LIMIT, WALK_LIMIT);
-      player.z = THREE.MathUtils.clamp(player.z + (-ahead * cos - strafe * sin) * step, -WALK_LIMIT, WALK_LIMIT);
-      player.y = eyeHeight + Math.sin(time * .012) * .023;
-      camera.position.copy(player);
-      needsRender = true;
-    } else if (player.y !== eyeHeight) {
-      player.y = eyeHeight;
-      camera.position.copy(player);
-      needsRender = true;
+      const x = THREE.MathUtils.clamp(player.x + (strafe * cos - ahead * sin) * step, -playerLimit, playerLimit);
+      const z = THREE.MathUtils.clamp(player.z + (-ahead * cos - strafe * sin) * step, -playerLimit, playerLimit);
+      const dx = x - player.x;
+      const dz = z - player.z;
+      pace = Math.min(1, Math.hypot(dx, dz) / (playerSpeed * dt));
+      if (pace > .01) {
+        const turn = Math.atan2(dx, dz) - heading;
+        const shortestTurn = Math.atan2(Math.sin(turn), Math.cos(turn));
+        heading += shortestTurn * (1 - Math.exp(-14 * dt));
+      }
+      player.set(x, 0, z);
     }
+    if (character) {
+      character.avatar.position.copy(player);
+      character.avatar.rotation.y = heading;
+      character.update(dt, pace);
+    }
+    updateFollowCamera(dt);
   }
 
   document.addEventListener('visibilitychange', () => {
@@ -312,21 +373,25 @@ async function startScene() {
 
   let previousTime = performance.now();
   function frame(time) {
-    const dt = Math.min((time - previousTime) / 1000, .10);
+    const dt = THREE.MathUtils.clamp((time - previousTime) / 1000, 0, .10);
     previousTime = time;
-    if (walking) walk(dt, time);
+    if (walking) walk(dt);
     else if (orbit.update()) needsRender = true;
     if (needsRender) {
       renderer.render(scene, camera);
-      camera.getWorldDirection(direction);
-      drawMap(camera.position, Math.atan2(-direction.x, -direction.z), walking);
+      if (walking) drawMap(player, heading - Math.PI, true);
+      else {
+        camera.getWorldDirection(direction);
+        drawMap(camera.position, Math.atan2(-direction.x, -direction.z), false);
+      }
       needsRender = false;
     }
   }
 
+  status.textContent = 'Сцена готова';
+  if (new URLSearchParams(location.search).get('mode') === 'walk') setMode(true);
   frame(previousTime);
   renderer.setAnimationLoop(frame);
-  status.textContent = 'Сцена готова';
 }
 
 startScene().catch(error => {
